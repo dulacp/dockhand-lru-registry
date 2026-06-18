@@ -153,12 +153,37 @@ func (proxy *Proxy) runGarbageCollection(ctx context.Context) {
 	common.LogIfError(err)
 }
 
+// runPurge removes interrupted-push remnants (tag-less repositories, malformed
+// link files) that would otherwise abort `registry garbage-collect`'s mark phase
+// and strand orphaned blobs on disk. It holds the full maintenance semaphore so
+// no writes are in flight while the filesystem is mutated — the same fence GC
+// relies on — which is why the purge needs no mtime/age guard.
+func (proxy *Proxy) runPurge(ctx context.Context) {
+	if err := proxy.MaintenanceSemaphore.Acquire(ctx, writers); err != nil {
+		common.Log.Warnf("unable to acquire lock skipping corrupt-object purge: %v", err)
+		return
+	}
+	defer proxy.MaintenanceSemaphore.Release(writers)
+	removed, err := PurgeCorruptObjects(proxy.CleanSettings.RegistryDir)
+	if err != nil {
+		common.Log.Warnf("corrupt-object purge: %v", err)
+		return
+	}
+	if removed > 0 {
+		common.Log.Infof("purged %d corrupt registry object(s) before garbage collection", removed)
+	}
+}
+
 func (proxy *Proxy) cleanup(ctx context.Context) {
 	common.Log.Debugf(
 		"executing scheduled cleanup based on TZ=%s '%s'",
 		proxy.CleanSettings.TimeZone,
 		proxy.CleanSettings.CronSchedule)
 
+	// Clear interrupted-push remnants first so the garbage collector's mark phase
+	// can complete; a single corrupt object otherwise aborts GC and strands every
+	// orphaned blob on disk until the volume fills.
+	proxy.runPurge(ctx)
 	proxy.runGarbageCollection(ctx)
 	remove, _ := proxy.shouldRemoveTags()
 	iteration := 0
